@@ -99,8 +99,9 @@ def test_compute_capability_parser(text, expected):
 
 def test_compute_capability_matches_llvm_15_bridge():
     assert _validate_compute_capability((8, 9)) == (8, 9)
-    with pytest.raises(CUDAEnzymeError, match=r"7.0\+"):
-        _validate_compute_capability((6, 1))
+    assert _validate_compute_capability((6, 0)) == (6, 0)
+    with pytest.raises(CUDAEnzymeError, match=r"6.0\+"):
+        _validate_compute_capability((5, 2))
     with pytest.raises(CUDAEnzymeError, match="Blackwell"):
         _validate_compute_capability((10, 0))
 

@@ -269,8 +269,8 @@ homogeneous scalar inputs, returning one scalar or a homogeneous tuple of them.
 A primal that writes its outputs through an array argument is not supported;
 neither are other array inputs, mixed types, activity annotations, general
 mutation, or kernel (`device=False`) differentiation. Derivatives must be called from CUDA-compiled code, not the host.
-The LLVM 15 Enzyme bridge currently supports compute capabilities 7.x through
-9.x; Numba-CUDA-MLIR's LLVM 20 path for Blackwell (10.x+) needs a matching
+The LLVM 15 Enzyme bridge currently supports compute capabilities 6.x through
+9.x (Pascal was checked on a Tesla P100, sm_60); Numba-CUDA-MLIR's LLVM 20 path for Blackwell (10.x+) needs a matching
 newer Enzyme toolchain.
 
 ### Development
