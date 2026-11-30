@@ -633,11 +633,11 @@ def _validate_compute_capability(cc):
         If the architecture needs an older or newer compiler path.
     """
 
-    if cc < (7, 0):
-        raise CUDAEnzymeError("Numba-CUDA-MLIR requires compute capability 7.0+")
+    if cc < (6, 0):
+        raise CUDAEnzymeError("Numba-CUDA-MLIR requires compute capability 6.0+")
     if cc >= (10, 0):
         raise CUDAEnzymeError(
-            "CUDA differentiation currently supports compute capabilities 7.x-9.x; "
+            "CUDA differentiation currently supports compute capabilities 6.x-9.x; "
             "Blackwell's LLVM 20 NVVM path is incompatible with the bundled LLVM 15 "
             "Enzyme plugin"
         )
