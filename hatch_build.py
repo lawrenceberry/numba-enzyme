@@ -34,7 +34,9 @@ into `_vendor/lib/` rather than kept at that top-level name because
 layout resolves without shipping a directory that sits outside the
 package.
 
-The wheel is tagged `py3-none-manylinux_2_38_x86_64`. Everything under
+Under cibuildwheel the wheel takes the build image's `AUDITWHEEL_PLAT`
+(`py3-none-manylinux_2_35_x86_64`), and a wheel staged from PyPI is
+tagged `py3-none-manylinux_2_38_x86_64`. Everything under
 `_vendor/` is a standalone executable or shared object rather than a
 CPython extension, and the package has no extension modules at all, so
 nothing here is ABI-specific and a CPython tag would only narrow which

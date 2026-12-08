@@ -66,11 +66,9 @@ packages = ["src/numba_enzyme"]
 [tool.hatch.build.targets.wheel.hooks.custom]
 path = "hatch_build.py"
 
-# UNVERIFIED end-to-end (no docker in the authoring sandbox). The custom
-# manylinux-x86_64-image must be built locally (`docker build -f
-# packaging/Dockerfile.manylinux -t numba-enzyme-manylinux .`) or pushed to
-# a registry the CI runner can pull before this works -- see
-# .github/workflows/wheels.yml.
+# The custom manylinux-x86_64-image must be built first (`docker build -t
+# numba-enzyme-manylinux -f packaging/Dockerfile.manylinux packaging`), as
+# release.yml does. Releases build their wheel this way.
 [tool.cibuildwheel]
 build = "cp313-*"
 skip = "*-musllinux_* *_i686 *win32* *macosx*"

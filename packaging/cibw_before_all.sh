@@ -7,11 +7,6 @@
 # (packaging/cibw_before_build.sh copies from here into
 # src/numba_enzyme/_vendor/ before each per-Python-version build).
 #
-# UNVERIFIED AS WRITTEN: authored without access to a real
-# cibuildwheel/Docker run (see packaging/Dockerfile.manylinux's header).
-# The cmake invocation itself is NOT a guess -- it's the exact one
-# already proven working in numba_autodiff/enzyme-build/ on the dev box.
-#
 # Usage: cibw_before_all.sh
 # (no project-dir argument needed -- Enzyme is cloned fresh from
 # GitHub, nothing from the project tree is read here)

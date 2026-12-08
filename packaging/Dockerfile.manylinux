@@ -1,19 +1,16 @@
 # Custom cibuildwheel container image for numba-enzyme (Linux x86_64).
 #
-# UNVERIFIED AS WRITTEN: no docker/podman was available in the sandbox
-# this was authored in, so this file has not been built or run. The
-# vendoring mechanics it exists to support (auditwheel correctly
-# repairing vendored *executables*, RPATH self-containment with zero
-# system LLVM present) WERE independently verified via a manual spike
-# outside Docker -- see the packaging plan / project memory for that.
-# This Dockerfile needs a real `docker build` + cibuildwheel run to
-# confirm before relying on it; expect to iterate.
+# release.yml builds it and runs cibuildwheel in it. To build a wheel
+# locally:
+#
+#   docker build -t numba-enzyme-manylinux -f packaging/Dockerfile.manylinux packaging
+#   uvx cibuildwheel==4.1.1 --platform linux
 #
 # Ubuntu 22.04 (glibc 2.35) base, with LLVM 15 from apt.llvm.org's
 # jammy channel. The base sets the wheel's glibc floor: auditwheel tags
 # it with the highest GLIBC_ symbol version any vendored binary uses.
 # The Debian trixie base used before gave manylinux_2_39, and
-# upstream's 0.1.3 wheel, which release.yml stages, gives 2_38
+# upstream's 0.1.3 wheel, which releases up to 0.3.1 staged, gives 2_38
 # (`__isoc23_*` from glibc 2.38 headers, `arc4random` from 2.36).
 
 FROM ubuntu:22.04

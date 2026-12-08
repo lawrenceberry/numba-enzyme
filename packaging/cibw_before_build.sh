@@ -5,8 +5,6 @@
 # pyproject.toml's hatchling force-include picks them up for this
 # specific wheel build.
 #
-# UNVERIFIED AS WRITTEN -- see packaging/Dockerfile.manylinux's header.
-#
 # Usage: cibw_before_build.sh <project-dir>
 # (cibuildwheel substitutes {project} for <project-dir> automatically)
 

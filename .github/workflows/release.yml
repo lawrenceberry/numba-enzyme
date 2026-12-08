@@ -1,9 +1,9 @@
 name: Release to PyPI
 
-# Tags own the release. `wheels.yml` builds the toolchain from source in the
-# manylinux image and is kept for verifying that path and for TestPyPI, but it
-# no longer publishes on a tag: two workflows uploading the same version would
-# race, and the second would fail on a file PyPI already has.
+# Tags own the release. `wheels.yml` is kept for TestPyPI, but it does not
+# publish on a tag: two workflows uploading the same version would race, and
+# the second would fail on a file PyPI already has. A manual run builds and
+# checks without publishing.
 on:
   push:
     tags: ["v*"]
@@ -18,39 +18,53 @@ jobs:
         with:
           enable-cache: true
 
-      # No cibuildwheel and no Docker: hatch_build.py stages the LLVM 15 +
-      # Enzyme binaries out of upstream's released manylinux wheel, which is
-      # where they come from either way, and the result is the same
-      # self-contained ~71 MB wheel -- under PyPI's 100 MB per-file limit.
-      - name: Build the sdist and wheel
-        run: uv build
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          test "v$version" = "$GITHUB_REF_NAME" || {
+            echo "tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          }
+
+      # The image sets the wheel's glibc floor: Ubuntu 22.04, so the toolchain
+      # built in it needs glibc 2.35 at most. The binaries used to come from
+      # upstream's 0.1.3 wheel, which needs 2.38. The Dockerfile copies
+      # nothing, so packaging/ serves as a small context.
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the wheel-build image
+        uses: docker/build-push-action@v6
+        with:
+          context: packaging
+          file: packaging/Dockerfile.manylinux
+          tags: numba-enzyme-manylinux:latest
+          load: true
+          cache-from: type=gha,scope=manylinux
+          cache-to: type=gha,mode=max,scope=manylinux
+
+      # Compiles the Enzyme plugin against the image's LLVM 15, vendors it
+      # with the LLVM tools, and runs auditwheel repair.
+      - name: Build the wheel
+        run: uvx cibuildwheel==4.1.1 --platform linux --output-dir dist
+        env:
+          CIBW_MANYLINUX_X86_64_IMAGE: numba-enzyme-manylinux:latest
+
+      # The hatch hook runs for wheels only, so the sdist carries no binaries.
+      - name: Build the sdist
+        run: uv build --sdist
 
       - name: Check the metadata PyPI will read
         run: uvx twine check --strict dist/*
 
-      # Install it and import it. Unpacking the wheel and running the binaries
-      # is not enough: 0.2.0 shipped unimportable, because __init__ looked its
-      # own version up under the distribution name this fork no longer uses,
-      # and nothing in this job touched Python's view of the package.
-      - name: Check the wheel installs and imports
-        run: |
-          uv venv --python 3.13 /tmp/check
-          VIRTUAL_ENV=/tmp/check uv pip install dist/*.whl
-          /tmp/check/bin/python -c "
-          import numba_enzyme
-          print('numba_enzyme', numba_enzyme.__version__)
-          from numba_enzyme import grad, jacfwd, jacrev, jvp, vjp
-          "
+      - name: Check the wheel on the runner's glibc
+        run: bash packaging/check_wheel.sh dist/*.whl
 
-      # The toolchain has to have survived the build with its permissions
-      # intact, and nothing else here would notice if it had not.
-      - name: Check the vendored toolchain runs
+      - name: Check the wheel on glibc 2.35
         run: |
-          python -m zipfile -e dist/*.whl unpacked/
-          chmod +x unpacked/numba_enzyme/_vendor/bin/*
-          unpacked/numba_enzyme/_vendor/bin/clang --version
-          unpacked/numba_enzyme/_vendor/bin/opt --version
-          unpacked/numba_enzyme/_vendor/bin/llvm-extract --version
+          docker run --rm \
+            -v "$PWD:/src:ro" -v "$(command -v uv):/usr/local/bin/uv:ro" \
+            -w /src ubuntu:22.04 \
+            bash packaging/check_wheel.sh dist/*.whl
 
       - uses: actions/upload-artifact@v4
         with:
@@ -59,6 +73,7 @@ jobs:
 
   publish:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # Trusted publishing: PyPI mints a short-lived token from this workflow's
     # OIDC identity, so no API token lives in the repository. A publisher for
