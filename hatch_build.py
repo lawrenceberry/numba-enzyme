@@ -71,7 +71,10 @@ _PYPI_RELEASE_JSON = "https://pypi.org/pypi/numba-enzyme/{version}/json"
 # manylinux rather than a bare `linux_x86_64`, which PyPI rejects outright.
 # 2.38 is the highest GLIBC_ symbol version any binary under _vendor/
 # references (measured over all 19 ELF files in the built wheel), which is
-# what auditwheel would derive from the contents anyway.
+# what auditwheel would derive from the contents anyway. A build image that
+# compiles the toolchain itself declares its own floor in AUDITWHEEL_PLAT
+# (packaging/Dockerfile.manylinux), and that tag replaces this one, or the
+# repaired wheel would carry both.
 _WHEEL_TAG = "py3-none-manylinux_2_38_x86_64"
 
 # Everything toolchain.py resolves, and so everything the staged tree
@@ -209,4 +212,5 @@ class VendorBuildHook(BuildHookInterface):
                 force_include[str(path)] = str(path.relative_to(src_root))
 
         build_data["pure_python"] = False
-        build_data["tag"] = _WHEEL_TAG
+        platform = os.environ.get("AUDITWHEEL_PLAT")
+        build_data["tag"] = f"py3-none-{platform}" if platform else _WHEEL_TAG
