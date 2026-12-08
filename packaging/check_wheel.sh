@@ -17,7 +17,9 @@ WHEEL="${1:?usage: check_wheel.sh <wheel>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_DIR="$(mktemp -d)/env"
 
-ldd --version | head -n 1
+# sed, not head: head exits after one line, ldd then dies of SIGPIPE, and
+# pipefail fails the script.
+ldd --version | sed -n 1p
 uv venv --python 3.13 "$ENV_DIR"
 VIRTUAL_ENV="$ENV_DIR" uv pip install "$WHEEL"
 
