@@ -78,6 +78,11 @@ test-command = "python -c \"import numba_enzyme\""
 
 [tool.cibuildwheel.linux]
 manylinux-x86_64-image = "numba-enzyme-manylinux"
+# RHEL 9 compiles its LLVM 15 for x86-64-v2 (SSE4.2, POPCNT), and the
+# manylinux tags assume baseline x86-64, so auditwheel would refuse the
+# vendored tools. RHEL 9 itself needs x86-64-v2, as does every Intel CPU
+# since 2008 and AMD CPU since 2011.
+repair-wheel-command = "auditwheel repair --disable-isa-ext-check -w {dest_dir} {wheel}"
 
 [tool.ruff]
 line-length = 88

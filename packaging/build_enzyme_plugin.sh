@@ -8,6 +8,10 @@
 #
 # Usage: build_enzyme_plugin.sh <output-dir>
 # Produces <output-dir>/Enzyme/LLVMEnzyme-15.so.
+#
+# LLVM_DIR names LLVM 15's CMake package directory. The default is
+# Debian's apt.llvm.org layout, which tests.yml uses. The wheel-build
+# image (packaging/Dockerfile.manylinux) sets RHEL's.
 
 set -euo pipefail
 
@@ -22,7 +26,7 @@ git clone --depth 1 --branch "$ENZYME_TAG" https://github.com/EnzymeAD/Enzyme.gi
 
 echo "== configuring Enzyme against LLVM 15 =="
 cmake -S "$WORK_DIR/enzyme-src/enzyme" -B "$OUTPUT_DIR" \
-    -DLLVM_DIR=/usr/lib/llvm-15/lib/cmake/llvm \
+    -DLLVM_DIR="${LLVM_DIR:-/usr/lib/llvm-15/lib/cmake/llvm}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DENZYME_CLANG=OFF \
     -DENZYME_MLIR=OFF \

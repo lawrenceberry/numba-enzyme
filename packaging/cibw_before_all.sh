@@ -28,10 +28,14 @@ bash "$SCRIPT_DIR/build_enzyme_plugin.sh" "$WORK_DIR/enzyme-build"
 
 echo "== staging vendored binaries =="
 cp "$WORK_DIR/enzyme-build/Enzyme/LLVMEnzyme-15.so" "$STAGING_DIR/enzyme/LLVMEnzyme-15.so"
-cp /usr/lib/llvm-15/bin/clang "$STAGING_DIR/bin/clang"
-cp /usr/lib/llvm-15/bin/opt "$STAGING_DIR/bin/opt"
-cp /usr/lib/llvm-15/bin/llvm-link "$STAGING_DIR/bin/llvm-link"
-cp /usr/lib/llvm-15/bin/llvm-extract "$STAGING_DIR/bin/llvm-extract"
+# LLVM_BIN holds the LLVM 15 tools: Debian's /usr/lib/llvm-15/bin by
+# default, /usr/bin in the RHEL-based wheel-build image, which sets it.
+# `-L` copies the binary a symlink points to (RHEL's clang -> clang-15).
+LLVM_BIN="${LLVM_BIN:-/usr/lib/llvm-15/bin}"
+cp -L "$LLVM_BIN/clang" "$STAGING_DIR/bin/clang"
+cp -L "$LLVM_BIN/opt" "$STAGING_DIR/bin/opt"
+cp -L "$LLVM_BIN/llvm-link" "$STAGING_DIR/bin/llvm-link"
+cp -L "$LLVM_BIN/llvm-extract" "$STAGING_DIR/bin/llvm-extract"
 # `clang -shared` shells out to a separate linker executable for the
 # final link step -- vendoring lld (LLVM's own linker) as `ld.lld`
 # right next to clang keeps this self-contained with no system linker
@@ -41,7 +45,7 @@ cp /usr/lib/llvm-15/bin/llvm-extract "$STAGING_DIR/bin/llvm-extract"
 # a fully stripped environment before wiring this in -- see build.py's
 # `-fuse-ld=lld` flag, which is what actually makes clang use this
 # instead of looking for a system `ld`.
-cp -L /usr/lib/llvm-15/bin/ld.lld "$STAGING_DIR/bin/ld.lld"
+cp -L "$LLVM_BIN/ld.lld" "$STAGING_DIR/bin/ld.lld"
 
 # The final `clang -shared` link step needs the C runtime startup
 # objects and libgcc that a system C toolchain (gcc/libc6-dev) normally
