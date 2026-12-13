@@ -1333,6 +1333,167 @@ def test_tuple_jvp_composes_into_a_second_derivative():
     )
 
 
+@cuda.jit(device=True)
+def cubic_device(x, y):
+    return (x * x * y, x * y * y + x * x * x)
+
+
+def test_tuple_jvp_composes_three_levels_deep():
+    """``jvp(jvp(jvp(f)))`` differentiates the second-order sweep in all four of its arguments.
+
+    The second level is a function of ``(x, u, v, w)``, so the third takes a
+    direction for each, ``(a, b, c, d)``: eight argument groups in all. It
+    returns ``D3 f[u, v, a] + D2 f[b, v] + D2 f[u, c] + D2 f[w, a] + D f[d]``.
+    """
+
+    if not cuda.is_available():
+        pytest.skip("a CUDA GPU is not available")
+    _require_numba_cuda_mlir_compiler()
+
+    cc = cuda.get_current_device().compute_capability
+    third = jvp(jvp(jvp(cubic_device, cc=cc), cc=cc), cc=cc)
+
+    @cuda.jit
+    def kernel(g, out):
+        value = cuda.local.array(2, types.float64)
+        third(
+            value,
+            g[0, 0], g[0, 1], g[1, 0], g[1, 1], g[2, 0], g[2, 1], g[3, 0], g[3, 1],
+            g[4, 0], g[4, 1], g[5, 0], g[5, 1], g[6, 0], g[6, 1], g[7, 0], g[7, 1],
+        )  # fmt: skip
+        for r in range(2):
+            out[r] = value[r]
+
+    groups = np.random.default_rng(0).normal(size=(8, 2))
+    out = cuda.device_array(2, dtype=np.float64)
+    kernel[1, 1](cuda.to_device(groups), out)
+
+    (x, y), u, v, w, a, b, c, d = groups
+    jacobian = np.asarray([[2 * x * y, x * x], [y * y + 3 * x * x, 2 * x * y]])
+    hessians = np.asarray(
+        [[[2 * y, 2 * x], [2 * x, 0.0]], [[6 * x, 2 * y], [2 * y, 2 * x]]]
+    )
+    thirds = np.zeros((2, 2, 2, 2))
+    for i, j, k in ((0, 0, 1), (0, 1, 0), (1, 0, 0)):
+        thirds[0, i, j, k] = 2.0
+    thirds[1, 0, 0, 0] = 6.0
+    for i, j, k in ((0, 1, 1), (1, 0, 1), (1, 1, 0)):
+        thirds[1, i, j, k] = 2.0
+    expected = (
+        np.einsum("oijk,i,j,k->o", thirds, u, v, a)
+        + np.einsum("oij,i,j->o", hessians, b, v)
+        + np.einsum("oij,i,j->o", hessians, u, c)
+        + np.einsum("oij,i,j->o", hessians, w, a)
+        + jacobian @ d
+    )
+    np.testing.assert_allclose(out.copy_to_host(), expected, rtol=1e-12)
+
+
+def test_divisions_become_powers_before_the_third_level():
+    """``a / b`` is ``a * pow(b, -1)`` for a value ``b`` and ``a * (1 / b)`` for a constant."""
+
+    from numba_enzyme.cuda import _divisions_as_powers
+
+    rewritten = _divisions_as_powers(
+        "declare float @__nv_sqrtf(float)\n\n"
+        "define float @f(float %0, float %1) {\n"
+        "  %3 = fdiv float 1.000000e+00, %1\n"
+        '  %4 = fdiv fast double %"a.b", %x\n'
+        "  %5 = fdiv float %3, 2.000000e+00\n"
+        "  %6 = fdiv fast float %5, 0x3E04865120000000\n"
+        "  %7 = fdiv float %5, 0.000000e+00\n"
+        "  ret float %3\n"
+        "}\n"
+    )
+    assert "declare float @__nv_powf(float, float)" in rewritten
+    assert "declare double @__nv_pow(double, double)" in rewritten
+    assert (
+        "  %numba_enzyme_reciprocal.0 = call float @__nv_powf"
+        "(float %1, float -1.000000e+00)\n"
+        "  %3 = fmul float 1.000000e+00, %numba_enzyme_reciprocal.0\n"
+    ) in rewritten
+    assert (
+        "  %numba_enzyme_reciprocal.1 = call fast double @__nv_pow"
+        "(double %x, double -1.000000e+00)\n"
+        '  %4 = fmul fast double %"a.b", %numba_enzyme_reciprocal.1\n'
+    ) in rewritten
+    assert "  %5 = fmul float %3, 0x3FE0000000000000\n" in rewritten
+    # 1 / 5.97e-10 rounded to single precision; a zero divisor stays
+    assert "  %6 = fmul fast float %5, 0x41D8F211C0000000\n" in rewritten
+    assert "  %7 = fdiv float %5, 0.000000e+00\n" in rewritten
+
+
+def test_negative_integer_powers_become_reciprocals_after_enzyme():
+    """``pow(b, -n)`` for n to 4 is a division and products; other powers stay."""
+
+    from numba_enzyme.cuda import _powers_as_reciprocals
+
+    rewritten = _powers_as_reciprocals(
+        "  %i = call fast float @__nv_powf(float %b, float -2.000000e+00) #1\n"
+        "  %j = tail call double @__nv_pow(double %x, double -4.000000e+00)\n"
+        "  %k = call double @__nv_pow(double %x, double -1.000000e+00)\n"
+        "  %l = call double @__nv_pow(double %x, double -5.000000e+00)\n"
+        "  %m = call double @__nv_pow(double %x, double %y)\n"
+    )
+    assert rewritten == (
+        "  %numba_enzyme_inverse.0 = fdiv float 1.000000e+00, %b\n"
+        "  %i = fmul float %numba_enzyme_inverse.0, %numba_enzyme_inverse.0\n"
+        "  %numba_enzyme_inverse.1 = fdiv double 1.000000e+00, %x\n"
+        "  %numba_enzyme_inverse_squared.1 = fmul double "
+        "%numba_enzyme_inverse.1, %numba_enzyme_inverse.1\n"
+        "  %j = fmul double %numba_enzyme_inverse_squared.1, "
+        "%numba_enzyme_inverse_squared.1\n"
+        "  %k = fdiv double 1.000000e+00, %x\n"
+        "  %l = call double @__nv_pow(double %x, double -5.000000e+00)\n"
+        "  %m = call double @__nv_pow(double %x, double %y)\n"
+    )
+
+
+@cuda.jit(device=True)
+def quotient_device(x, y):
+    return (y / x, (y * y) / x)
+
+
+def test_three_levels_of_a_small_divisor_stay_in_single_precision():
+    """The third sweep of ``y / x`` at ``x = 2e-7`` in float32.
+
+    Enzyme's quotient rule divides by ``x**8`` three levels deep, zero in
+    single precision, and the sweep was not a number even along zero
+    directions. With the division as a power it is ``-6 y / x**4``, and
+    ``-6 y**2 / x**4`` for the second output.
+    """
+
+    if not cuda.is_available():
+        pytest.skip("a CUDA GPU is not available")
+    _require_numba_cuda_mlir_compiler()
+
+    cc = cuda.get_current_device().compute_capability
+    third = jvp(jvp(jvp(quotient_device, cc=cc), cc=cc), cc=cc)
+
+    @cuda.jit
+    def kernel(g, out):
+        value = cuda.local.array(2, types.float32)
+        for case in range(2):
+            s = g[1 + case]
+            zero = g[0]
+            third(
+                value,
+                g[3], g[4], s, zero, s, zero, zero, zero,
+                s, zero, zero, zero, zero, zero, zero, zero,
+            )  # fmt: skip
+            for r in range(2):
+                out[case, r] = value[r]
+
+    x, y = 2.0e-7, 3.0
+    out = cuda.device_array((2, 2), dtype=np.float32)
+    kernel[1, 1](cuda.to_device(np.asarray([0.0, 0.0, 1.0, x, y], np.float32)), out)
+    along_zero, along_x = out.copy_to_host()
+    np.testing.assert_array_equal(along_zero, 0.0)
+    np.testing.assert_allclose(
+        along_x, [-6.0 * y / x**4, -6.0 * y * y / x**4], rtol=1e-5
+    )
+
+
 def test_only_a_forward_sweep_can_be_an_inner_level():
     """A derivative composes over a jvp; nothing composes over anything else."""
 

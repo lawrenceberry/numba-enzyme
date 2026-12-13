@@ -17,8 +17,10 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
+import struct
 import subprocess
 import threading
 import typing
@@ -85,6 +87,8 @@ def _prepasses() -> str:
     if value is None:
         return _DEFAULT_PREPASSES
     return "" if value.strip().lower() in _PREPASSES_OFF else value.strip()
+
+
 _LOADED_CUDA_DERIVATIVES = {}
 _LOAD_LOCK = threading.RLock()
 _MLIR_COMPILE_LOCK = threading.RLock()
@@ -1512,7 +1516,12 @@ def _synthesise_cuda_tuple(
                     list(inner.args[level_args:]),
                 )
             )
-        level_params += mirrored_params(f"d{position}_")
+        # A direction per argument of the level below, which holds a copy of
+        # the primal's parameters per group: one group at the first level,
+        # two at the second.
+        for group in range(len(level_params) // n_parameters):
+            prefix = f"d{position}_" if group == 0 else f"d{position}_{group}_"
+            level_params += mirrored_params(prefix)
         level_fn, level_args = inner, 2 * level_args
 
     symbols = {}
@@ -1748,6 +1757,8 @@ def _cuda_cache_key(
         "toolchain": _toolchain_fingerprint(),
         "prepasses": _prepasses(),
     }
+    if depth >= _POWER_DEPTH:
+        material["divisions"] = "powers, constant reciprocals"
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
 
 
@@ -1938,6 +1949,183 @@ def _sanitize_for_libnvvm(llvm_ir: str) -> str:
     return "\n".join(lines)
 
 
+_POWER_DEPTH = 3
+_FAST_MATH_FLAGS = r"(?:[ \t]+(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc))*"
+_LIBDEVICE_POW = {"float": "__nv_powf", "double": "__nv_pow"}
+
+
+def _reciprocal_constant(ty: str, constant: str) -> str | None:
+    """
+    The reciprocal of an LLVM floating-point literal, as a literal of ``ty``.
+
+    Parameters
+    ----------
+    ty : str
+        ``float`` or ``double``.
+    constant : str
+        A decimal literal, or the sixteen hexadecimal digits of a double.
+
+    Returns
+    -------
+    str or None
+        The reciprocal in LLVM's hexadecimal spelling, which is the double a
+        ``float`` literal extends to. ``None`` when the constant is zero or
+        its reciprocal leaves the type's range.
+    """
+
+    if constant.startswith("0x"):
+        (value,) = struct.unpack(">d", bytes.fromhex(constant[2:]))
+    else:
+        value = float(constant)
+    if value == 0.0 or not math.isfinite(value):
+        return None
+    reciprocal = 1.0 / value
+    if ty == "float":
+        try:
+            (reciprocal,) = struct.unpack("f", struct.pack("f", reciprocal))
+        except OverflowError:
+            return None
+    if reciprocal == 0.0 or not math.isfinite(reciprocal):
+        return None
+    return "0x" + struct.pack(">d", reciprocal).hex().upper()
+
+
+def _divisions_as_powers(llvm_ir: str) -> str:
+    """
+    Spell every division by a value as a product with its power minus one.
+
+    Enzyme's forward rule for ``a / b`` is ``(da * b - a * db) / (b * b)``,
+    and each further level differentiates that quotient by the same rule: two
+    levels divide by ``b**4`` and three by ``b**8``. In single precision
+    ``b**8`` underflows to zero for ``|b| < 2e-6`` and overflows for
+    ``|b| > 6e4``, so the third forward sweep of ``1 / b`` is not a number
+    there, whatever its tangents. Its rule for ``pow(b, c)`` with a constant
+    exponent is ``c * pow(b, c - 1) * db``, which stays the size of the
+    derivative itself: ``pow(b, -4)`` at the third level. ``a / b`` and
+    ``a * pow(b, -1)`` are the same function, a negative ``b`` included,
+    since the exponent is an integer.
+
+    A constant divisor goes through the same quotient rule, its powers
+    folded: three levels of ``a / 6e-10`` divide by a literal zero. That
+    division becomes a product with the constant's reciprocal, rounded to
+    the type, unless the reciprocal is not a finite number.
+
+    Parameters
+    ----------
+    llvm_ir : str
+        The primal's LLVM IR, before Enzyme.
+
+    Returns
+    -------
+    str
+        The IR with each ``fdiv`` by an SSA value replaced by a libdevice
+        ``pow`` and an ``fmul``, and each ``fdiv`` by a constant by an
+        ``fmul``.
+    """
+
+    used = set()
+    count = 0
+
+    def product(match):
+        nonlocal count
+        indent, result, flags, ty, numerator, divisor = match.groups()
+        used.add(ty)
+        reciprocal = f"%numba_enzyme_reciprocal.{count}"
+        count += 1
+        return (
+            f"{indent}{reciprocal} = call{flags} {ty} @{_LIBDEVICE_POW[ty]}"
+            f"({ty} {divisor}, {ty} -1.000000e+00)\n"
+            f"{indent}{result} = fmul{flags} {ty} {numerator.strip()}, {reciprocal}"
+        )
+
+    llvm_ir = re.sub(
+        rf"^([ \t]*)(%[^\s=]+)[ \t]*=[ \t]*fdiv({_FAST_MATH_FLAGS})[ \t]+"
+        r"(float|double)[ \t]+([^,\n]+),[ \t]*(%[^\s,]+)[^\n]*$",
+        product,
+        llvm_ir,
+        flags=re.MULTILINE,
+    )
+
+    def by_reciprocal(match):
+        indent, result, flags, ty, numerator, constant = match.groups()
+        reciprocal = _reciprocal_constant(ty, constant)
+        if reciprocal is None:
+            return match.group(0)
+        return f"{indent}{result} = fmul{flags} {ty} {numerator.strip()}, {reciprocal}"
+
+    llvm_ir = re.sub(
+        rf"^([ \t]*)(%[^\s=]+)[ \t]*=[ \t]*fdiv({_FAST_MATH_FLAGS})[ \t]+"
+        r"(float|double)[ \t]+([^,\n]+),[ \t]*"
+        r"(0x[0-9A-Fa-f]{16}|-?\d+\.\d+e[+-]\d+)[ \t]*$",
+        by_reciprocal,
+        llvm_ir,
+        flags=re.MULTILINE,
+    )
+    for ty in sorted(used):
+        name = _LIBDEVICE_POW[ty]
+        if not re.search(rf"^declare\b[^\n]*@{name}\(", llvm_ir, flags=re.MULTILINE):
+            llvm_ir = re.sub(
+                r"^define\b",
+                f"declare {ty} @{name}({ty}, {ty})\n\ndefine",
+                llvm_ir,
+                count=1,
+                flags=re.MULTILINE,
+            )
+    return llvm_ir
+
+
+def _powers_as_reciprocals(llvm_ir: str) -> str:
+    """
+    Spell ``pow(b, -n)`` for ``n`` from 1 to 4 as products of ``1 / b``.
+
+    The inverse of :func:`_divisions_as_powers` on Enzyme's output, where
+    nothing is differentiated any more: three levels leave ``pow(b, -1)`` to
+    ``pow(b, -4)``, and a libdevice ``pow`` costs many times a division. The
+    products carry no fast-math flags, so that no later pass regroups them
+    into a division by ``b**n``.
+
+    Parameters
+    ----------
+    llvm_ir : str
+        Differentiated LLVM IR.
+
+    Returns
+    -------
+    str
+        The IR with those calls replaced by an ``fdiv`` and up to two
+        ``fmul``.
+    """
+
+    count = 0
+
+    def reciprocal(match):
+        nonlocal count
+        indent, result, ty, base, power = match.groups()
+        inverse = f"%numba_enzyme_inverse.{count}"
+        square = f"%numba_enzyme_inverse_squared.{count}"
+        count += 1
+        divide = f"fdiv {ty} 1.000000e+00, {base}"
+        if power == "1":
+            return f"{indent}{result} = {divide}"
+        lines = [f"{indent}{inverse} = {divide}"]
+        if power == "2":
+            lines.append(f"{indent}{result} = fmul {ty} {inverse}, {inverse}")
+        else:
+            lines.append(f"{indent}{square} = fmul {ty} {inverse}, {inverse}")
+            last = inverse if power == "3" else square
+            lines.append(f"{indent}{result} = fmul {ty} {square}, {last}")
+        return "\n".join(lines)
+
+    return re.sub(
+        rf"^([ \t]*)(%[^\s=]+)[ \t]*=[ \t]*(?:tail[ \t]+)?call{_FAST_MATH_FLAGS}"
+        r"[ \t]+(float|double)[ \t]+@__nv_powf?\((?:float|double)[ \t]+([^\s,]+),"
+        r"[ \t]*(?:float|double)[ \t]+-([1-4])\.000000e\+00\)[^\n]*$",
+        reciprocal,
+        llvm_ir,
+        flags=re.MULTILINE,
+    )
+
+
 def _internalise_primal(llvm_ir: str, entry_symbol: str) -> str:
     """
     Give the linked primal internal linkage.
@@ -2125,6 +2313,12 @@ def build_cuda(
             check=True,
         )
         kernel_path = optimised_path
+    if depth >= _POWER_DEPTH:
+        # Three levels of Enzyme's quotient rule divide by a divisor's eighth
+        # power (``_divisions_as_powers``).
+        powers_path = entry_dir / "kernel_powers.ll"
+        powers_path.write_text(_divisions_as_powers(kernel_path.read_text()))
+        kernel_path = powers_path
 
     # Enzyme preprocesses a callee before resolving a marker nested inside it,
     # so a reverse endpoint over a forward composition level cannot be built in
@@ -2188,6 +2382,8 @@ def build_cuda(
         source_path = enzyme_path
 
     enzyme_ir = _sanitize_for_libnvvm(source_path.read_text())
+    if depth >= _POWER_DEPTH:
+        enzyme_ir = _powers_as_reciprocals(enzyme_ir)
     if re.search(r"\bcall\b[^\n]*@__enzyme_(?:autodiff|fwddiff)", enzyme_ir):
         raise CUDAEnzymeError("Enzyme left unresolved differentiation marker calls")
     cc_text = f"{compute_capability[0]}{compute_capability[1]}"
