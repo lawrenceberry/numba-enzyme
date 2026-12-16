@@ -37,7 +37,7 @@ from numba_enzyme.build import _cache_dir, _toolchain_fingerprint
 from numba_enzyme.toolchain import get_toolchain
 
 _CUDA_CC_ENV_VAR = "NUMBA_ENZYME_CUDA_CC"
-_CUDA_CACHE_SCHEMA = 9
+_CUDA_CACHE_SCHEMA = 10
 _PREPASSES_ENV_VAR = "NUMBA_ENZYME_CUDA_PREPASSES"
 _DEFAULT_PREPASSES = "default<O3>,function(sroa,instcombine)"
 _PREPASS_FLAGS = (
@@ -1952,6 +1952,48 @@ def _sanitize_for_libnvvm(llvm_ir: str) -> str:
 _POWER_DEPTH = 3
 _FAST_MATH_FLAGS = r"(?:[ \t]+(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc))*"
 _LIBDEVICE_POW = {"float": "__nv_powf", "double": "__nv_pow"}
+# The fast-math flags Enzyme gives a derivative, less `reassoc`: see `_without_reassociation`.
+_FAST_WITHOUT_REASSOC = ("nnan", "ninf", "nsz", "arcp", "contract", "afn")
+_FLAGGED_OP = re.compile(
+    r"\b(fadd|fsub|fmul|fdiv|frem|fneg|fcmp|call|phi|select)"
+    r"((?:[ \t]+(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc))+)"
+)
+
+
+def _without_reassociation(ir: str) -> str:
+    """
+    Drop `reassoc` from the floating-point flags of a derivative's IR.
+
+    Enzyme marks a derivative's instructions `fast`. The derivatives need
+    the rest of it: without `nnan` and `ninf`, some derivatives leave their
+    finite differences by orders of magnitude. Reassociation is what breaks
+    on Blackwell, where nvJitLink links a 9.0 build for the device and
+    regroups float32 derivatives until they overflow. Every other flag
+    stays.
+
+    Parameters
+    ----------
+    ir : str
+        Textual LLVM IR.
+
+    Returns
+    -------
+    str
+        The IR with `fast` spelled out without `reassoc`, and a lone
+        `reassoc` removed.
+    """
+
+    def flags(match: re.Match) -> str:
+        kept = []
+        for flag in match.group(2).split():
+            if flag == "fast":
+                kept.extend(_FAST_WITHOUT_REASSOC)
+            elif flag != "reassoc":
+                kept.append(flag)
+        kept = list(dict.fromkeys(kept))
+        return match.group(1) + "".join(f" {flag}" for flag in kept)
+
+    return _FLAGGED_OP.sub(flags, ir)
 
 
 def _reciprocal_constant(ty: str, constant: str) -> str | None:
@@ -2382,6 +2424,7 @@ def build_cuda(
         source_path = enzyme_path
 
     enzyme_ir = _sanitize_for_libnvvm(source_path.read_text())
+    enzyme_ir = _without_reassociation(enzyme_ir)
     if depth >= _POWER_DEPTH:
         enzyme_ir = _powers_as_reciprocals(enzyme_ir)
     if re.search(r"\bcall\b[^\n]*@__enzyme_(?:autodiff|fwddiff)", enzyme_ir):
