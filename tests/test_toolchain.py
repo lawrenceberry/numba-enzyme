@@ -20,6 +20,9 @@ def test_get_toolchain_resolves_existing_executables():
 def test_missing_tool_raises_toolchain_error(monkeypatch):
     get_toolchain.cache_clear()
     monkeypatch.setattr(
+        "numba_enzyme.toolchain._VENDOR_DIR", Path("/nonexistent/vendor")
+    )
+    monkeypatch.setattr(
         "numba_enzyme.toolchain._DEV_VENDOR_DIR", Path("/nonexistent/dev-vendor")
     )
     monkeypatch.setattr("numba_enzyme.toolchain._which", lambda name: None)
@@ -30,6 +33,9 @@ def test_missing_tool_raises_toolchain_error(monkeypatch):
 
 def test_plugin_path_override(monkeypatch, tmp_path):
     get_toolchain.cache_clear()
+    monkeypatch.setattr(
+        "numba_enzyme.toolchain._VENDOR_DIR", tmp_path / "absent-vendor"
+    )
     monkeypatch.setattr(
         "numba_enzyme.toolchain._DEV_VENDOR_DIR", tmp_path / "absent-dev-vendor"
     )
