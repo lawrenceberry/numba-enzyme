@@ -1,4 +1,5 @@
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -121,3 +122,67 @@ def test_falls_back_to_system_when_vendor_dir_absent(monkeypatch, tmp_path):
     assert tc.clang != absent_dir / "bin" / "clang"
     assert tc.clang.is_file()
     get_toolchain.cache_clear()
+
+
+_AMDGCN_MODULE = """
+target datalayout = "e-p:64:64-p1:64:64-p5:32:32-i64:64-n32:64-S32-G1"
+target triple = "amdgcn-amd-amdhsa"
+
+@enzyme_dup = external global i32
+
+declare double @sin(double)
+declare double @__enzyme_fwddiff(i8*, ...)
+
+define double @f(double* %x) {
+entry:
+  %v = load double, double* %x, align 8
+  %s = call double @sin(double %v)
+  %r = fmul double %s, %v
+  ret double %r
+}
+
+define double @df(double* %x, double* %dx) {
+entry:
+  %dup = load i32, i32* @enzyme_dup, align 4
+  %r = call double (i8*, ...) @__enzyme_fwddiff(
+      i8* bitcast (double (double*)* @f to i8*),
+      i32 %dup, double* %x, double* %dx)
+  ret double %r
+}
+"""
+
+
+def test_enzyme_differentiates_a_module_for_amd_gpus(tmp_path):
+    """
+    A caller that targets AMD GPUs through numba.hip hands this toolchain
+    IR with the amdgcn triple and links the sweep for the device
+    itself. LLVM 15 has no AMD backend built in here, and needs none: the
+    pass works on the IR.
+    """
+    get_toolchain.cache_clear()
+    try:
+        tc = get_toolchain()
+    except ToolchainError as exc:
+        pytest.skip(str(exc))
+    source = tmp_path / "amdgcn.ll"
+    source.write_text(_AMDGCN_MODULE)
+    done = subprocess.run(
+        [
+            str(tc.opt),
+            f"-load-pass-plugin={tc.enzyme_plugin}",
+            "-passes=enzyme",
+            "-S",
+            str(source),
+            "-o",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    get_toolchain.cache_clear()
+    assert done.returncode == 0, done.stderr
+    assert 'target triple = "amdgcn-amd-amdhsa"' in done.stdout
+    assert "@fwddiffef" in done.stdout
+    assert "@__enzyme_fwddiff(i8* bitcast" not in done.stdout
+    # the derivative of sin: an intrinsic the caller maps to the device library
+    assert "cos" in done.stdout
