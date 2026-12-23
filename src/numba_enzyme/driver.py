@@ -96,10 +96,11 @@ class SynthesisedDriver:
         against the kernel's own IR.
     jvp_symbol : str
         Name of the forward-mode entry point, ``jvp_<entry_symbol>``.
-    vjp_symbol : str
+    vjp_symbol : str or None
         Name of the reverse-mode vector-Jacobian product entry point,
         ``vjp_<entry_symbol>``. A gradient is this product seeded with one,
-        so reverse mode needs no second entry point of its own.
+        so reverse mode needs no second entry point of its own. `None` for
+        a forward-only driver.
 
     See Also
     --------
@@ -118,7 +119,7 @@ class SynthesisedDriver:
 
     ir: str
     jvp_symbol: str
-    vjp_symbol: str
+    vjp_symbol: str | None
 
 
 def _target_lines(kernel_ir: str) -> tuple[str, str]:
@@ -560,6 +561,60 @@ def _synthesise_jvp(primal: _Primal) -> str:
     return symbol
 
 
+def _primal_for(kernel: LoweredKernel) -> _Primal:
+    """
+    Declare a kernel and Enzyme's activity markers in a fresh driver module.
+
+    Parameters
+    ----------
+    kernel : numba_enzyme.lowering.LoweredKernel
+        The validated, compiled kernel to differentiate.
+
+    Returns
+    -------
+    _Primal
+        The module with the kernel's declaration, ready for the entry points
+        `_synthesise_jvp` and `_synthesise_vjp` add.
+    """
+    _, _, *flat_strs = kernel.arg_types
+    scalar_type = _SCALAR_IR_TYPE[kernel.return_type]
+    storage_type = (
+        scalar_type
+        if kernel.n_outputs == 1
+        else ir.ArrayType(scalar_type, kernel.n_outputs)
+    )
+
+    module = ir.Module(name="numba_enzyme_driver")
+    module.triple, module.data_layout = _target_lines(kernel.ir)
+
+    kernel_fn = ir.Function(
+        module,
+        ir.FunctionType(
+            ir.IntType(32),
+            [
+                storage_type.as_pointer(),
+                _EXCINFO_PTR_TYPE.as_pointer(),
+                *(_ir_type_from_str(s) for s in flat_strs),
+            ],
+        ),
+        name=kernel.entry_symbol,
+    )
+    enzyme_dup = ir.GlobalVariable(module, ir.IntType(32), name="enzyme_dup")
+    enzyme_dup.linkage = "external"
+    enzyme_const = ir.GlobalVariable(module, ir.IntType(32), name="enzyme_const")
+    enzyme_const.linkage = "external"
+
+    return _Primal(
+        kernel=kernel,
+        module=module,
+        function=kernel_fn,
+        dup=enzyme_dup,
+        const=enzyme_const,
+        scalar_type=scalar_type,
+        storage_type=storage_type,
+    )
+
+
 def synthesise(kernel: LoweredKernel) -> SynthesisedDriver:
     """
     Build the Enzyme driver module for a lowered kernel.
@@ -591,45 +646,50 @@ def synthesise(kernel: LoweredKernel) -> SynthesisedDriver:
     >>> synthesise(lower(f)).vjp_symbol  # doctest: +SKIP
     'vjp__ZN...'
     """
-    _, _, *flat_strs = kernel.arg_types
-    scalar_type = _SCALAR_IR_TYPE[kernel.return_type]
-    storage_type = (
-        scalar_type
-        if kernel.n_outputs == 1
-        else ir.ArrayType(scalar_type, kernel.n_outputs)
-    )
-
-    module = ir.Module(name="numba_enzyme_driver")
-    module.triple, module.data_layout = _target_lines(kernel.ir)
-
-    kernel_fn = ir.Function(
-        module,
-        ir.FunctionType(
-            ir.IntType(32),
-            [
-                storage_type.as_pointer(),
-                _EXCINFO_PTR_TYPE.as_pointer(),
-                *(_ir_type_from_str(s) for s in flat_strs),
-            ],
-        ),
-        name=kernel.entry_symbol,
-    )
-    enzyme_dup = ir.GlobalVariable(module, ir.IntType(32), name="enzyme_dup")
-    enzyme_dup.linkage = "external"
-    enzyme_const = ir.GlobalVariable(module, ir.IntType(32), name="enzyme_const")
-    enzyme_const.linkage = "external"
-
-    primal = _Primal(
-        kernel=kernel,
-        module=module,
-        function=kernel_fn,
-        dup=enzyme_dup,
-        const=enzyme_const,
-        scalar_type=scalar_type,
-        storage_type=storage_type,
-    )
+    primal = _primal_for(kernel)
     jvp_symbol = _synthesise_jvp(primal)
     vjp_symbol = _synthesise_vjp(primal)
     return SynthesisedDriver(
-        ir=str(module), jvp_symbol=jvp_symbol, vjp_symbol=vjp_symbol
+        ir=str(primal.module), jvp_symbol=jvp_symbol, vjp_symbol=vjp_symbol
+    )
+
+
+def synthesise_forward(kernel: LoweredKernel) -> SynthesisedDriver:
+    """
+    Build the Enzyme driver module with the forward-mode entry only.
+
+    For a caller that links the sweep into code of its own, such as an ODE
+    kernel compiled with plain Numba for the CPU. Such a caller runs Enzyme
+    over this module itself, and a reverse-mode entry would cost it a
+    reverse sweep nothing calls.
+
+    Parameters
+    ----------
+    kernel : numba_enzyme.lowering.LoweredKernel
+        The validated, compiled kernel to differentiate.
+
+    Returns
+    -------
+    SynthesisedDriver
+        The driver module defining `jvp_<entry>` for `kernel`. Its
+        `vjp_symbol` is `None`.
+
+    See Also
+    --------
+    synthesise : The driver with both entry points.
+
+    Examples
+    --------
+    >>> from numba_enzyme.driver import synthesise_forward
+    >>> from numba_enzyme.lowering import lower
+    >>> from numba_enzyme.types import Float64
+    >>> def f(x: Float64) -> Float64:
+    ...     return x * x
+    >>> synthesise_forward(lower(f)).vjp_symbol is None  # doctest: +SKIP
+    True
+    """
+    primal = _primal_for(kernel)
+    jvp_symbol = _synthesise_jvp(primal)
+    return SynthesisedDriver(
+        ir=str(primal.module), jvp_symbol=jvp_symbol, vjp_symbol=None
     )

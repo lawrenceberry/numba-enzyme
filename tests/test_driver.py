@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from numba_enzyme.build import build
-from numba_enzyme.driver import synthesise
+from numba_enzyme.driver import synthesise, synthesise_forward
 from numba_enzyme.lowering import lower
 from numba_enzyme.runtime import load
 from numba_enzyme.types import Array1D, Float32, Float64
@@ -207,3 +207,22 @@ def test_jacobians_reject_array_arguments():
         diff.jacfwd(x)
     with pytest.raises(TypeError, match="does not support array arguments"):
         diff.jacrev(x)
+
+
+
+def test_forward_only_driver_has_no_reverse_entry():
+    """
+    A caller that links the sweep into its own code runs Enzyme itself, so
+    it wants `jvp_<entry>` and nothing Enzyme would spend a reverse sweep on.
+    """
+    kernel = lower(farr)
+    both, forward = synthesise(kernel), synthesise_forward(kernel)
+    assert forward.jvp_symbol == both.jvp_symbol
+    assert forward.vjp_symbol is None
+    assert f'@"{forward.jvp_symbol}"' in forward.ir
+    assert "__enzyme_fwddiff" in forward.ir
+    assert "vjp_" not in forward.ir and "__enzyme_autodiff" not in forward.ir
+    # the same kernel declaration and markers as the full driver
+    for line in forward.ir.splitlines():
+        if line.startswith(("declare", "target", "@")):
+            assert line in both.ir
