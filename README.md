@@ -321,6 +321,33 @@ level or in `enzyme` or `lib`. `numba_enzyme.inkernel.unavailable()` reports
 what is missing. Set `NUMBA_ENZYME_KEEP=dir` to keep the IR files of every
 build.
 
+### AMD device functions
+
+`jvp` also differentiates device functions from `numba.hip`, the Numba
+backend of ROCm's [hip-python](https://github.com/ROCm/hip-python):
+
+```python
+from numba import hip
+
+@hip.jit(device=True)
+def f(y, t, p):
+    return (p[0] * y[0] * y[1], math.sin(t) * y[1])
+
+tangent = jvp(f, signature=signature)  # called from device code, as above
+```
+
+`numba.hip` lowers with llvmlite before it passes the IR to ROCm's LLVM, so
+the LLVM 15 tools can read it. `numba_enzyme` returns the sweep to the device
+as bitcode, with maths calls to the device library and allocas in address
+space 5. `numba.hip` then links it into the calling kernel. `cc` sets the
+architecture, for example `gfx942`, and defaults to that of the current
+device. Sweeps use double precision.
+
+On AMD systems, install without the `cuda` extra. That extra installs
+numba-cuda-mlir, which depends on NVIDIA's `cuda-bindings`. Both
+`cuda-bindings` and ROCm's `hip-python-interop` provide the module
+`cuda.bindings`.
+
 ### Development
 
 Install the locked Python environment and bootstrap the matching LLVM 15 and

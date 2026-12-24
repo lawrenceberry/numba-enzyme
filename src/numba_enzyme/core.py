@@ -91,8 +91,10 @@ def _differentiate(func, mode, signature, cc):
 
     if backend is None and is_cuda_device_function(func):
         return lazy_cuda_derivative(func, mode, signature=signature, cc=cc, depth=depth)
-    from numba_enzyme import njit
+    from numba_enzyme import hip, njit
 
+    if backend == "hip" or (backend is None and hip.is_hip_device_function(func)):
+        return hip.lazy_derivative(func, mode, signature, cc, depth)
     if backend == "njit" or signature is not None:
         if cc is not None:
             raise TypeError("cc is only valid for device functions")
@@ -181,11 +183,13 @@ def jvp(func: Callable, *, signature=None, cc=None) -> Callable:
         Concrete specialization to differentiate. For a CUDA device function
         it optionally constrains lazy call-site specialization. For a Python
         or ``numba.njit`` function it asks for a sweep that other nopython
-        code calls (:mod:`numba_enzyme.njit`).
-    cc : tuple of int, optional
-        CUDA compute capability as ``(major, minor)``. If omitted, the backend
-        uses the current device's compute capability.
-        This option is invalid for CPU functions.
+        code calls (:mod:`numba_enzyme.njit`), and for a ``numba.hip`` device
+        function it is required (:mod:`numba_enzyme.hip`).
+    cc : tuple of int or str, optional
+        CUDA compute capability as ``(major, minor)``, or the AMD
+        architecture for ``numba.hip``, such as ``"gfx942"``. If omitted,
+        the backend uses the current device's. This option is invalid for
+        CPU functions.
 
     Returns
     -------
@@ -195,8 +199,8 @@ def jvp(func: Callable, *, signature=None, cc=None) -> Callable:
         `float` for a scalar CPU output, a tuple for a tuple-valued CPU output,
         or one scalar for CUDA. The CUDA result is a device callable intended
         for use inside CUDA-compiled code. With a `signature`, a plain-Numba
-        function gives a callable for nopython code that takes
-        ``(out, *args, *directions)``.
+        or ``numba.hip`` function gives a callable for compiled code that
+        takes ``(out, *args, *directions)``.
 
     For a tuple-returning CUDA primal the call takes the array shape
     ``(tangent, *args, *directions)``, one mirrored direction set per sweep;
@@ -212,7 +216,7 @@ def jvp(func: Callable, *, signature=None, cc=None) -> Callable:
 
     A derivative for compiled callers is also a valid primal: ``jvp(jvp(f))``
     is the second-order forward sweep. On CUDA every endpoint composes over a
-    `jvp`, and for plain Numba a `jvp` does. On CUDA the
+    `jvp`, and for plain Numba and ``numba.hip`` a `jvp` does. On CUDA the
     chain is recorded rather than applied -- an already-built derivative is an
     external symbol with no body for Enzyme to differentiate -- and emitted as
     definitions, one Enzyme run per stage.

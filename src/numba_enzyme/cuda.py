@@ -1903,7 +1903,12 @@ def _sanitize_for_libnvvm(llvm_ir: str) -> str:
         min_max,
         llvm_ir,
     )
-    llvm_ir = re.sub(r"^declare[^\n]*@llvm\.[su](?:min|max)\.i\d+\([^\n]*\n", "", llvm_ir, flags=re.MULTILINE)
+    llvm_ir = re.sub(
+        r"^declare[^\n]*@llvm\.[su](?:min|max)\.i\d+\([^\n]*\n",
+        "",
+        llvm_ir,
+        flags=re.MULTILINE,
+    )
 
     # Enzyme expresses derivatives of libdevice calls using standard LLVM math
     # intrinsics.  CUDA 12's libNVVM rejects several of those intrinsics, but
@@ -2032,7 +2037,9 @@ def _reciprocal_constant(ty: str, constant: str) -> str | None:
     return "0x" + struct.pack(">d", reciprocal).hex().upper()
 
 
-def _divisions_as_powers(llvm_ir: str) -> str:
+def _divisions_as_powers(
+    llvm_ir: str, power: dict[str, str] | None = None, kinds: str = "float|double"
+) -> str:
     """
     Spell every division by a value as a product with its power minus one.
 
@@ -2056,6 +2063,12 @@ def _divisions_as_powers(llvm_ir: str) -> str:
     ----------
     llvm_ir : str
         The primal's LLVM IR, before Enzyme.
+    power : dict, optional
+        The ``pow`` function to call for ``"float"`` and for ``"double"``.
+        libdevice's by default.
+    kinds : str, optional
+        The types whose divisions are rewritten, as alternatives of a
+        regular expression. Both by default.
 
     Returns
     -------
@@ -2065,6 +2078,7 @@ def _divisions_as_powers(llvm_ir: str) -> str:
         ``fmul``.
     """
 
+    power = _LIBDEVICE_POW if power is None else power
     used = set()
     count = 0
 
@@ -2075,14 +2089,14 @@ def _divisions_as_powers(llvm_ir: str) -> str:
         reciprocal = f"%numba_enzyme_reciprocal.{count}"
         count += 1
         return (
-            f"{indent}{reciprocal} = call{flags} {ty} @{_LIBDEVICE_POW[ty]}"
+            f"{indent}{reciprocal} = call{flags} {ty} @{power[ty]}"
             f"({ty} {divisor}, {ty} -1.000000e+00)\n"
             f"{indent}{result} = fmul{flags} {ty} {numerator.strip()}, {reciprocal}"
         )
 
     llvm_ir = re.sub(
         rf"^([ \t]*)(%[^\s=]+)[ \t]*=[ \t]*fdiv({_FAST_MATH_FLAGS})[ \t]+"
-        r"(float|double)[ \t]+([^,\n]+),[ \t]*(%[^\s,]+)[^\n]*$",
+        rf"({kinds})[ \t]+([^,\n]+),[ \t]*(%[^\s,]+)[^\n]*$",
         product,
         llvm_ir,
         flags=re.MULTILINE,
@@ -2097,14 +2111,14 @@ def _divisions_as_powers(llvm_ir: str) -> str:
 
     llvm_ir = re.sub(
         rf"^([ \t]*)(%[^\s=]+)[ \t]*=[ \t]*fdiv({_FAST_MATH_FLAGS})[ \t]+"
-        r"(float|double)[ \t]+([^,\n]+),[ \t]*"
+        rf"({kinds})[ \t]+([^,\n]+),[ \t]*"
         r"(0x[0-9A-Fa-f]{16}|-?\d+\.\d+e[+-]\d+)[ \t]*$",
         by_reciprocal,
         llvm_ir,
         flags=re.MULTILINE,
     )
     for ty in sorted(used):
-        name = _LIBDEVICE_POW[ty]
+        name = power[ty]
         if not re.search(rf"^declare\b[^\n]*@{name}\(", llvm_ir, flags=re.MULTILINE):
             llvm_ir = re.sub(
                 r"^define\b",
@@ -2116,7 +2130,7 @@ def _divisions_as_powers(llvm_ir: str) -> str:
     return llvm_ir
 
 
-def _powers_as_reciprocals(llvm_ir: str) -> str:
+def _powers_as_reciprocals(llvm_ir: str, power: str = "__nv_powf?") -> str:
     """
     Spell ``pow(b, -n)`` for ``n`` from 1 to 4 as products of ``1 / b``.
 
@@ -2130,6 +2144,9 @@ def _powers_as_reciprocals(llvm_ir: str) -> str:
     ----------
     llvm_ir : str
         Differentiated LLVM IR.
+    power : str, optional
+        A regular expression for the names of the ``pow`` functions.
+        libdevice's by default.
 
     Returns
     -------
@@ -2160,7 +2177,7 @@ def _powers_as_reciprocals(llvm_ir: str) -> str:
 
     return re.sub(
         rf"^([ \t]*)(%[^\s=]+)[ \t]*=[ \t]*(?:tail[ \t]+)?call{_FAST_MATH_FLAGS}"
-        r"[ \t]+(float|double)[ \t]+@__nv_powf?\((?:float|double)[ \t]+([^\s,]+),"
+        rf"[ \t]+(float|double)[ \t]+@{power}\((?:float|double)[ \t]+([^\s,]+),"
         r"[ \t]*(?:float|double)[ \t]+-([1-4])\.000000e\+00\)[^\n]*$",
         reciprocal,
         llvm_ir,
