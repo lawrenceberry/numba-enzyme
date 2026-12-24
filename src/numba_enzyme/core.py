@@ -73,6 +73,7 @@ def _differentiate(func, mode, signature, cc):
     # definitions in one module when the outermost call site is compiled.
     base = getattr(func, "_numba_enzyme_primal", None)
     depth = 1
+    backend = None
     if base is not None:
         inner_mode = getattr(func, "_numba_enzyme_mode", None)
         if inner_mode != "jvp":
@@ -81,14 +82,28 @@ def _differentiate(func, mode, signature, cc):
                 "directional derivative (jvp) can be an inner level"
             )
         depth = func._numba_enzyme_depth + 1
+        # A sweep for compiled callers remembers what it was built for.
+        backend = getattr(func, "_numba_enzyme_backend", None)
+        if backend is not None:
+            signature = signature or func._numba_enzyme_signature
+            cc = cc or getattr(func, "_numba_enzyme_cc", None)
         func = base
 
-    if is_cuda_device_function(func):
+    if backend is None and is_cuda_device_function(func):
         return lazy_cuda_derivative(func, mode, signature=signature, cc=cc, depth=depth)
+    from numba_enzyme import njit
+
+    if backend == "njit" or signature is not None:
+        if cc is not None:
+            raise TypeError("cc is only valid for device functions")
+        return njit.lazy_derivative(func, mode, signature, depth)
     if depth != 1:
-        raise TypeError("composing derivatives is only supported for CUDA")
-    if signature is not None or cc is not None:
-        raise TypeError("signature and cc are only valid for CUDA device functions")
+        raise TypeError(
+            "composing derivatives needs a device function, or a signature "
+            "for callers inside nopython code"
+        )
+    if cc is not None:
+        raise TypeError("cc is only valid for device functions")
     if not is_annotated(func):
         return lazy_derivative(func, mode)
     differentiated = load(build(func))
@@ -162,10 +177,11 @@ def jvp(func: Callable, *, signature=None, cc=None) -> Callable:
         homogeneous tuple result, or a ``@cuda.jit(device=True)`` dispatcher.
         Types are inferred from each call unless a CPU function is fully
         annotated with `numba_enzyme.types`.
-    signature : numba_cuda_mlir.typing.Signature, optional
-        Concrete specialization to differentiate for a CUDA device function.
-        This optionally constrains lazy call-site specialization and is invalid
-        for CPU functions.
+    signature : numba_cuda_mlir.typing.Signature or numba.core.typing.Signature, optional
+        Concrete specialization to differentiate. For a CUDA device function
+        it optionally constrains lazy call-site specialization. For a Python
+        or ``numba.njit`` function it asks for a sweep that other nopython
+        code calls (:mod:`numba_enzyme.njit`).
     cc : tuple of int, optional
         CUDA compute capability as ``(major, minor)``. If omitted, the backend
         uses the current device's compute capability.
@@ -178,7 +194,9 @@ def jvp(func: Callable, *, signature=None, cc=None) -> Callable:
         values (both the same length as `func`'s arguments). It returns one
         `float` for a scalar CPU output, a tuple for a tuple-valued CPU output,
         or one scalar for CUDA. The CUDA result is a device callable intended
-        for use inside CUDA-compiled code.
+        for use inside CUDA-compiled code. With a `signature`, a plain-Numba
+        function gives a callable for nopython code that takes
+        ``(out, *args, *directions)``.
 
     For a tuple-returning CUDA primal the call takes the array shape
     ``(tangent, *args, *directions)``, one mirrored direction set per sweep;
@@ -192,8 +210,9 @@ def jvp(func: Callable, *, signature=None, cc=None) -> Callable:
     survives. Asking for a single column therefore needs no separate endpoint,
     only a literal seed.
 
-    A CUDA derivative is also a valid primal: ``jvp(jvp(f))`` is the
-    second-order forward sweep, and every endpoint composes over a `jvp`. The
+    A derivative for compiled callers is also a valid primal: ``jvp(jvp(f))``
+    is the second-order forward sweep. On CUDA every endpoint composes over a
+    `jvp`, and for plain Numba a `jvp` does. On CUDA the
     chain is recorded rather than applied -- an already-built derivative is an
     external symbol with no body for Enzyme to differentiate -- and emitted as
     definitions, one Enzyme run per stage.

@@ -240,7 +240,7 @@ def test_cpu_functions_reject_cuda_only_options(builder):
     def cpu_function(x: Float32) -> Float32:
         return x * x
 
-    with pytest.raises(TypeError, match="only valid for CUDA"):
+    with pytest.raises(TypeError, match="only valid for device functions"):
         builder(cpu_function, cc=(8, 0))
 
 

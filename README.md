@@ -273,6 +273,54 @@ The LLVM 15 Enzyme bridge currently supports compute capabilities 6.x through
 9.x (Pascal was checked on a Tesla P100, sm_60); Numba-CUDA-MLIR's LLVM 20 path for Blackwell (10.x+) needs a matching
 newer Enzyme toolchain.
 
+### CPU device functions
+
+Without a `signature`, `jvp` of a Python function returns a callable for the
+host. With one, it returns a function that you call from `numba.njit` code.
+Numba links the sweep into the caller, where LLVM can inline it. Use this
+form in kernels that take a derivative at every step of a loop.
+
+```python
+import math
+
+import numba
+from numba import types
+from numba_enzyme import jvp
+
+def f(y, t, p):
+    return (p[0] * y[0] * y[1], math.sin(t) * y[1])
+
+array = types.Array(types.float64, 1, "C")
+signature = types.UniTuple(types.float64, 2)(array, types.float64, array)
+tangent = jvp(f, signature=signature)
+
+@numba.njit
+def step(out, y, t, p, dy, dt, dp):
+    tangent(out, y, t, p, dy, dt, dp)  # out = Df(y, t, p)[(dy, dt, dp)]
+```
+
+`f` takes float64 scalars and C-contiguous 1-D float64 arrays, and returns a
+float64 or a homogeneous tuple of them. Call the sweep as
+`(out, *args, *directions)`.
+
+Sweeps compose. For a function of one argument, `jvp(jvp(f, signature=...))`
+takes `(out, x, u, v, w)` and writes `D2f(x)[u, v] + Df(x)[w]` to `out`. Each
+further `jvp` doubles the arguments after `out`, so a third takes eight. The
+build starts when Numba types the first call.
+
+Enzyme cannot differentiate through Numba's allocator, so the build rejects
+functions that call `numpy.zeros`. For scratch space, use
+`numba_enzyme.njit.stack_array(size, dtype)`, which allocates on the caller's
+stack. Numba must see `size` as a constant.
+
+The build needs `opt`, `llvm-link` and `llvm-extract` from LLVM 15 and the
+Enzyme plugin. These tools read the IR of numba 0.61 with llvmlite 0.44. The
+Linux wheel includes them. On other platforms, set `NUMBA_ENZYME_TOOLS` to a
+directory with the tools in `bin` or `llvm15/bin`, and the plugin at the top
+level or in `enzyme` or `lib`. `numba_enzyme.inkernel.unavailable()` reports
+what is missing. Set `NUMBA_ENZYME_KEEP=dir` to keep the IR files of every
+build.
+
 ### Development
 
 Install the locked Python environment and bootstrap the matching LLVM 15 and
@@ -295,7 +343,6 @@ the complete suite directly:
 ```bash
 uv run pytest
 ```
-
 
 ### Scope
 * It is still not possible to mark the arguments as active or constant.
